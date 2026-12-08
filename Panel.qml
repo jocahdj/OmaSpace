@@ -191,7 +191,7 @@ Panel {
 
     Item {
       id: iconRoot
-      anchors.fill: parent
+      // No anchors: BarIconContent hands an unsized wrapper its icon canvas.
       readonly property color inkColor: root.bar ? root.bar.foreground : "white"
       readonly property color gapColor: root.bar ? root.bar.background : "black"
 
