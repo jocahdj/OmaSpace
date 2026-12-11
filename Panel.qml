@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 
 // Bar widget + popup panel for saving/restoring which apps live on which
 // Hyprland workspace. All the actual hyprctl/JSON work happens in the
@@ -404,7 +405,7 @@ Panel {
         opened: root.confirmDeleteName !== ""
         message: "Delete layout '" + root.confirmDeleteName + "'?"
         confirmText: "Delete"
-        background: Color.background
+        background: Commons.Color.background
         foreground: root.bar.foreground
         onCanceled: root.cancelDelete()
         onConfirmed: root.confirmDelete()
