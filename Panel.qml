@@ -251,42 +251,33 @@ Panel {
   }
   Component.onCompleted: root.refresh()
 
-  // A small fan of three slanted, solid rounded rectangles — like pages of
-  // an open book — standing in for the app's "OmaSpace" bar icon instead of
-  // a plain Unicode glyph. Each of the back two pages carries a thin border
-  // in the bar's own background color, which is what makes it read as a
-  // separate page peeking out from behind the one on top rather than a
-  // single blurred blob — a plain foreground-colored outline is too subtle
-  // at 18px. Colors track the bar's live theme.
+  // A tiled layout: one main window with two stacked beside it. The panes are
+  // separated by real gaps, not borders in the bar's background color, so the
+  // icon stays readable on a transparent bar. Drawn on a 16-unit grid and
+  // rounded to whole pixels to keep the edges sharp.
   Component {
-    id: layersIcon
+    id: tiledIcon
 
     Item {
       id: iconRoot
       // No anchors: BarIconContent hands an unsized wrapper its icon canvas.
-      readonly property color inkColor: root.bar ? root.bar.foreground : "white"
-      readonly property color gapColor: root.bar ? root.bar.background : "black"
+      readonly property real unit: Math.min(width, height) / 16
 
       Repeater {
         model: [
-          { angle: -22, dx: -0.16, dy: -0.12, fade: 0.5 },
-          { angle: -3, dx: 0.02, dy: 0.02, fade: 0.75 },
-          { angle: 20, dx: 0.17, dy: 0.13, fade: 1.0 }
+          { left: 2, top: 2, right: 8, bottom: 14 },
+          { left: 10, top: 2, right: 14, bottom: 7 },
+          { left: 10, top: 9, right: 14, bottom: 14 }
         ]
 
         Rectangle {
           required property var modelData
-          required property int index
-          width: iconRoot.width * 0.54
-          height: iconRoot.height * 0.72
-          radius: Math.min(width, height) * 0.22
-          color: Qt.rgba(iconRoot.inkColor.r, iconRoot.inkColor.g, iconRoot.inkColor.b, modelData.fade)
-          border.width: index < 2 ? Math.max(1, iconRoot.width * 0.09) : 0
-          border.color: iconRoot.gapColor
-          x: (iconRoot.width - width) / 2 + modelData.dx * iconRoot.width
-          y: (iconRoot.height - height) / 2 + modelData.dy * iconRoot.height
-          rotation: modelData.angle
-          z: index
+          x: Math.round(modelData.left * iconRoot.unit)
+          y: Math.round(modelData.top * iconRoot.unit)
+          width: Math.round(modelData.right * iconRoot.unit) - x
+          height: Math.round(modelData.bottom * iconRoot.unit) - y
+          radius: 1.2 * iconRoot.unit
+          color: root.bar ? root.bar.foreground : "white"
         }
       }
     }
@@ -296,7 +287,7 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    iconComponent: layersIcon
+    iconComponent: tiledIcon
     onPressed: function(b) { root.toggle() }
   }
 

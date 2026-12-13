@@ -21,7 +21,7 @@ longer need them. The plugin is licensed under the [MIT license](LICENSE).
 
 ## Use
 
-Click the layered pages icon in the bar (top-right by default).
+Click the tiled windows icon in the bar (top-right by default).
 
 - **Save current layout** — snapshots every window on every workspace right
   now under the name typed into the field.
