@@ -679,6 +679,84 @@ cmd_restore() {
   [[ ${#no_window[@]} -eq 0 ]]
 }
 
+# jq filter for the windows a layout covers: the same ones cmd_save records.
+# Windows on special workspaces (scratchpads) are not part of any layout, so
+# they are neither compared nor closed.
+readonly LAYOUT_WINDOWS_JQ='map(select(.mapped == true and .workspace.id >= 1 and (.class // "") != ""))'
+
+# Compares the open windows with a saved layout, for the panel to decide
+# whether restoring needs a warning. Prints {"status": ..., "open": [class]}:
+#   same     the same apps are on the same workspaces
+#   empty    nothing is open, so there is nothing to lose
+#   differs  anything else
+cmd_check() {
+  local name="${1:?Usage: window-layouts.sh check <name>}"
+  validate_name "$name"
+  local clients
+  clients="$(hyprctl clients -j 2>/dev/null)" || exit 1
+  jq -c --arg name "$name" --argjson state "$STATE_JSON" '
+    ('"$LAYOUT_WINDOWS_JQ"' | map([.workspace.id, .class]) | sort) as $open
+    | ([$state.layouts[$name] // {} | to_entries[] | (.key | tonumber) as $ws | .value[] | [$ws, .class]] | sort) as $saved
+    | {
+        status: (if $open == $saved then "same" elif $open == [] then "empty" else "differs" end),
+        open: ($open | map(.[1]))
+      }' <<<"$clients"
+}
+
+# Asks every window a layout covers to close, the way Super+W does, and waits
+# for them. Nothing is ever killed: an app that asks about unsaved work gets
+# up to 30s for an answer, and stays open if it is not given one.
+close_layout_windows() {
+  local clients batch pid i
+  clients="$(hyprctl clients -j 2>/dev/null | jq -c "$LAYOUT_WINDOWS_JQ")" || return 1
+  batch="$(jq -r 'map(.address | select(test("^0x[0-9a-f]+$")) | "dispatch hl.dsp.window.close({ window = \"address:\(.)\" })") | join(" ; ")' <<<"$clients")"
+  [[ -n "$batch" ]] || return 0
+  hyprctl --batch "$batch" >/dev/null 2>&1
+
+  local left="[]"
+  for (( i = 0; i < 150; i++ )); do
+    left="$(hyprctl clients -j 2>/dev/null | jq -c --argjson was "$clients" \
+      '($was | map(.address)) as $a | map(select(.mapped == true and (.address | IN($a[]))))')"
+    [[ "$left" == "[]" ]] && break
+    sleep 0.2
+  done
+
+  # An app can outlive its window while it saves its state, and refuses to
+  # start again until it is done (Firefox does). Give those that closed a few
+  # seconds to exit; ones that stay running in the background are left alone.
+  local -a pids=()
+  mapfile -t pids < <(jq -r --argjson left "${left:-[]}" \
+    '[.[].pid] - [$left[].pid] | unique | .[] | select(. > 1)' <<<"$clients")
+  for (( i = 0; i < 25; i++ )); do
+    local running=0
+    for pid in "${pids[@]}"; do
+      kill -0 "$pid" 2>/dev/null && running=1
+    done
+    (( running )) || break
+    sleep 0.2
+  done
+
+  if [[ -n "$left" && "$left" != "[]" ]]; then
+    notify "Still open: $(jq -r 'map(.class | gsub("[<>&]"; "")) | unique | join(", ")' <<<"$left")"
+  fi
+}
+
+# Closes what is open, then restores. Only the panel calls this, after the
+# user has answered Yes to its warning.
+cmd_replace() {
+  local name="${1:?Usage: window-layouts.sh replace-progress <name>}"
+  validate_name "$name"
+  # Never close anything for a layout that can't be restored afterwards.
+  if ! jq -e --arg n "$name" '.layouts | has($n)' <<<"$STATE_JSON" >/dev/null; then
+    notify "Layout '$name' not found"
+    exit 1
+  fi
+  echo closing
+  close_layout_windows || die "Could not read the open windows; nothing was closed"
+  echo restoring
+  cmd_restore "$name"
+}
+
 cmd_delete() {
   local name="${1:?Usage: window-layouts.sh delete <name>}"
   validate_name "$name"
@@ -797,12 +875,14 @@ case "${1:-}" in
   save) shift; cmd_save "$@" ;;
   restore) shift; cmd_restore "$@" ;;
   restore-progress) shift; RESTORE_PROGRESS=1; cmd_restore "$@" ;;
+  check) shift; cmd_check "$@" ;;
+  replace-progress) shift; RESTORE_PROGRESS=1; cmd_replace "$@" ;;
   delete) shift; cmd_delete "$@" ;;
   set-boot) shift; cmd_set_boot "$@" ;;
   restore-boot) shift; cmd_restore_boot "$@" ;;
   list) shift; cmd_list ;;
   *)
-    echo "Usage: $(basename -- "$0") {save|restore|restore-progress|delete|set-boot|restore-boot|list} [name]" >&2
+    echo "Usage: $(basename -- "$0") {save|restore|restore-progress|check|replace-progress|delete|set-boot|restore-boot|list} [name]" >&2
     exit 1
     ;;
 esac

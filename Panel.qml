@@ -156,7 +156,13 @@ Panel {
     }
     return groups
   }
+  // True while a confirmed restore waits for the open apps to close.
+  property bool closingApps: false
   function onRestoreLine(line) {
+    if (line === "closing" || line === "restoring") {
+      root.closingApps = line === "closing"
+      return
+    }
     var parts = String(line).split("\t")
     if (parts.length !== 4) return
     var idx = parseInt(parts[0], 10)
@@ -170,13 +176,61 @@ Panel {
     if (!found) next.push(entry)
     root.restoreEntries = next
   }
-  function restoreLayout(name) {
+
+  // Restore first compares the layout with what is open. If they differ, the
+  // warning asks before anything is closed: Yes closes the open apps and
+  // restores, No does nothing. If they match, or nothing is open, there is
+  // nothing to lose and it restores straight away.
+  property string checkingName: ""
+  property string warnRestoreName: ""
+  property var warnOpenApps: []
+  function requestRestore(name) {
+    if (restorer.running || checker.running) return
+    root.checkingName = name
+    checker.command = root.helperCommand.concat(["check", name])
+    checker.running = true
+  }
+  function onRestoreChecked(raw) {
+    var name = root.checkingName
+    root.checkingName = ""
+    // The panel was closed while checking: the click no longer stands.
+    if (!name || !root.opened) return
+    var result = null
+    if (raw.length <= root.maxListBytes) {
+      try { result = JSON.parse(raw) } catch (e) { result = null }
+    }
+    if (result && result.status === "differs" && Array.isArray(result.open)) {
+      root.warnOpenApps = result.open
+      root.warnRestoreName = name
+    } else {
+      // Also when the check failed: a plain restore never closes anything.
+      root.restoreLayout(name, false)
+    }
+  }
+  function confirmRestore() {
+    var name = root.warnRestoreName
+    root.cancelRestore()
+    if (name) root.restoreLayout(name, true)
+  }
+  function cancelRestore() { root.warnRestoreName = "" }
+  // "foot ×3, firefox"
+  function appSummary(classes) {
+    var counts = {}, order = []
+    for (var i = 0; i < classes.length; i++) {
+      var c = String(classes[i])
+      if (!Object.prototype.hasOwnProperty.call(counts, c)) { counts[c] = 0; order.push(c) }
+      counts[c]++
+    }
+    return order.map(function(c) { return counts[c] > 1 ? c + " ×" + counts[c] : c }).join(", ")
+  }
+
+  function restoreLayout(name, closeFirst) {
     if (restorer.running) return
     root.lastRestoredName = ""
     root.restoringName = name
     root.restoreEntriesFor = name
     root.restoreEntries = []
-    restorer.command = root.helperCommand.concat(["restore-progress", name])
+    restorer.command = root.helperCommand.concat([closeFirst ? "replace-progress" : "restore-progress", name])
     restorer.running = true
   }
   function deleteLayout(name) { runMutation(["delete", name]) }
@@ -220,6 +274,15 @@ Panel {
   }
 
   Process {
+    id: checker
+    clearEnvironment: true
+    environment: root.helperEnvironment
+    stdout: StdioCollector {
+      onStreamFinished: root.onRestoreChecked(this.text)
+    }
+  }
+
+  Process {
     id: restorer
     clearEnvironment: true
     environment: root.helperEnvironment
@@ -230,6 +293,7 @@ Panel {
       root.lastRestoreOk = exitCode === 0
       root.lastRestoredName = root.restoringName
       root.restoringName = ""
+      root.closingApps = false
       restoreResultTimer.restart()
     }
   }
@@ -243,7 +307,10 @@ Panel {
   onOpenedChanged: {
     if (root.opened) {
       root.refresh()
-    } else if (!restorer.running) {
+      return
+    }
+    root.cancelRestore()
+    if (!restorer.running) {
       // The last restore's status stays until the panel is closed.
       root.restoreEntriesFor = ""
       root.restoreEntries = []
@@ -299,12 +366,17 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(400))
-    contentHeight: panel.fittedContentHeight(contentColumn.implicitHeight, Style.space(560))
+    contentHeight: panel.fittedContentHeight(
+      Math.max(contentColumn.implicitHeight, restoreWarning.opened ? restoreWarning.neededHeight : 0), Style.space(560))
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      onCloseRequested: root.close()
+      // While the warning is up the keys belong to it; Escape means No.
+      onCloseRequested: restoreWarning.opened ? root.cancelRestore() : root.close()
+      onMoveRequested: function(dx, dy) { if (restoreWarning.opened) restoreWarning.toggleChoice() }
+      onTabRequested: function(direction) { if (restoreWarning.opened) restoreWarning.toggleChoice() }
+      onActivateRequested: function(modifiers) { if (restoreWarning.opened) restoreWarning.activate() }
 
       ScrollView {
         id: scrollArea
@@ -433,19 +505,19 @@ Panel {
                   id: restoreBtn
                   readonly property bool busy: root.restoringName === layoutRow.layoutName
                   readonly property bool showResult: root.lastRestoredName === layoutRow.layoutName
-                  text: busy ? "Restoring…"
+                  text: busy ? (root.closingApps ? "Closing…" : "Restoring…")
                     : showResult ? (root.lastRestoreOk ? "Restored" : "Check")
                     : "Restore"
                   iconText: busy ? "󰑐" : showResult ? (root.lastRestoreOk ? "󰄬" : "󰀦") : ""
                   iconSpinning: busy
-                  enabled: root.restoringName === ""
+                  enabled: root.restoringName === "" && root.checkingName === ""
                   opacity: enabled || busy ? 1 : 0.5
                   tooltipText: showResult && !root.lastRestoreOk
                     ? "Some apps didn't open a window — see the notification" : ""
                   background: showResult && !root.lastRestoreOk ? "#b26a00" : "#2e7d32"
                   foreground: "#ffffff"
                   accent: background
-                  onClicked: root.restoreLayout(layoutRow.layoutName)
+                  onClicked: root.requestRestore(layoutRow.layoutName)
                 }
 
                 PanelActionButton {
@@ -559,6 +631,19 @@ Panel {
         foreground: root.bar.foreground
         onCanceled: root.cancelDelete()
         onConfirmed: root.confirmDelete()
+      }
+
+      RestoreWarning {
+        id: restoreWarning
+        anchors.fill: parent
+        opened: root.warnRestoreName !== ""
+        layoutName: root.warnRestoreName
+        openApps: root.appSummary(root.warnOpenApps)
+        foreground: root.bar ? root.bar.foreground : Commons.Color.foreground
+        fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+        onOpenedChanged: if (opened) keyCatcher.forceActiveFocus()
+        onCanceled: root.cancelRestore()
+        onConfirmed: root.confirmRestore()
       }
     }
   }

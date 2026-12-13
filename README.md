@@ -11,7 +11,7 @@ GNU coreutils, jq and Python 3 at `/usr/bin/python3`. The helper also uses
 `omarchy hook install` and `omarchy-notification-send`.
 
 Install OmaSpace through the Omarchy plugin marketplace and add the OmaSpace
-widget to your bar. Keep `Panel.qml`, `window-layouts.sh`, `state-store.py`
+widget to your bar. Keep `Panel.qml`, `RestoreWarning.qml`, `window-layouts.sh`, `state-store.py`
 and `manifest.json` together in the installed plugin directory.
 
 Before removing the plugin through the plugin manager, disable **Run on boot**
@@ -27,6 +27,12 @@ Click the tiled windows icon in the bar (top-right by default).
   now under the name typed into the field.
 - Each saved layout shows **Restore** (relaunches every app straight onto its
   saved workspace) and **✕** (delete, with confirmation).
+- If the open apps differ from the layout, **Restore** warns first. **Yes**
+  closes every open app and then restores; **No** does nothing. Apps are asked
+  to close, never killed, so one that wants to save your work can still ask:
+  if it is still open after 30 seconds it is left alone and the restore goes
+  on. Scratchpad windows are not touched. Restoring on boot never closes
+  anything.
 - Turn on a layout’s **Run on boot** switch to restore it automatically after
   login; turn the switch off to disable that. Turning it on
   installs a small `post-boot` hook (via `omarchy hook install post-boot ...`,
