@@ -3,7 +3,7 @@ import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
 
-// The warning shown before a restore that closes what is open. The shell's
+// The warning shown before a restore that has to close windows. The shell's
 // ConfirmDialog preselects its confirm button and takes its colors from the
 // theme; this one is always red and preselects No, so a stray Enter never
 // closes anything.
@@ -12,7 +12,7 @@ Item {
 
   property bool opened: false
   property string layoutName: ""
-  property string openApps: ""
+  property string closingApps: ""
   property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
   // White text stays readable on this in light and dark themes alike.
@@ -62,7 +62,7 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         x: Style.space(14)
         textFormat: Text.PlainText
-        text: "󰀦  Your open apps will close"
+        text: "󰀦  Some apps will close"
         color: "#ffffff"
         font.family: root.fontFamily
         font.pixelSize: Style.font.subtitle
@@ -81,7 +81,7 @@ Item {
       Text {
         width: parent.width
         textFormat: Text.PlainText
-        text: "What's open now doesn't match '" + root.layoutName + "'. Restoring it will close all your open apps, and you might lose unsaved work."
+        text: "What's open now doesn't match '" + root.layoutName + "'. Restoring it will close the apps below, and you might lose unsaved work in them."
         color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
@@ -93,12 +93,12 @@ Item {
       Text {
         width: parent.width
         textFormat: Text.PlainText
-        text: "Open now: " + root.openApps
+        text: "Will close: " + root.closingApps
         color: Util.alpha(root.foreground, 0.75)
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         wrapMode: Text.Wrap
-        maximumLineCount: 3
+        maximumLineCount: 6
         elide: Text.ElideRight
       }
 

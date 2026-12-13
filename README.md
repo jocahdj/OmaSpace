@@ -27,12 +27,14 @@ Click the tiled windows icon in the bar (top-right by default).
   now under the name typed into the field.
 - Each saved layout shows **Restore** (relaunches every app straight onto its
   saved workspace) and **✕** (delete, with confirmation).
-- If the open apps differ from the layout, **Restore** warns first. **Yes**
-  closes every open app and then restores; **No** does nothing. Apps are asked
-  to close, never killed, so one that wants to save your work can still ask:
-  if it is still open after 30 seconds it is left alone and the restore goes
-  on. Scratchpad windows are not touched. Restoring on boot never closes
-  anything.
+- If apps are open that don't belong in the layout, **Restore** warns first and
+  lists them. **Yes** closes those and then restores; **No** does nothing. An
+  app belongs if the layout has it on that workspace, so one on the wrong
+  workspace closes and reopens on the right one. Apps already in place stay
+  open. Apps are asked to close, never killed, so one that wants to save your
+  work can still ask: if it is still open after 30 seconds it is left alone and
+  the restore goes on. Scratchpad windows are not touched. Restoring on boot
+  never closes anything.
 - Turn on a layout’s **Run on boot** switch to restore it automatically after
   login; turn the switch off to disable that. Turning it on
   installs a small `post-boot` hook (via `omarchy hook install post-boot ...`,

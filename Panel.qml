@@ -177,13 +177,13 @@ Panel {
     root.restoreEntries = next
   }
 
-  // Restore first compares the layout with what is open. If they differ, the
-  // warning asks before anything is closed: Yes closes the open apps and
-  // restores, No does nothing. If they match, or nothing is open, there is
-  // nothing to lose and it restores straight away.
+  // Restore first asks the helper which open windows don't belong in the
+  // layout. If there are any, the warning lists them: Yes closes those and
+  // restores, No does nothing. If there are none, nothing has to close and it
+  // restores straight away.
   property string checkingName: ""
   property string warnRestoreName: ""
-  property var warnOpenApps: []
+  property var warnWindows: []
   function requestRestore(name) {
     if (restorer.running || checker.running) return
     root.checkingName = name
@@ -199,18 +199,18 @@ Panel {
     if (raw.length <= root.maxListBytes) {
       try { result = JSON.parse(raw) } catch (e) { result = null }
     }
-    if (result && result.status === "differs" && Array.isArray(result.open)) {
-      root.warnOpenApps = result.open
+    if (Array.isArray(result) && result.length > 0) {
+      root.warnWindows = result
       root.warnRestoreName = name
     } else {
       // Also when the check failed: a plain restore never closes anything.
-      root.restoreLayout(name, false)
+      root.restoreLayout(name, [])
     }
   }
   function confirmRestore() {
     var name = root.warnRestoreName
     root.cancelRestore()
-    if (name) root.restoreLayout(name, true)
+    if (name) root.restoreLayout(name, root.warnWindows.map(function(w) { return String(w.address) }))
   }
   function cancelRestore() { root.warnRestoreName = "" }
   // "foot ×3, firefox"
@@ -224,13 +224,15 @@ Panel {
     return order.map(function(c) { return counts[c] > 1 ? c + " ×" + counts[c] : c }).join(", ")
   }
 
-  function restoreLayout(name, closeFirst) {
+  // Closes the windows at these addresses first, if any.
+  function restoreLayout(name, closeAddresses) {
     if (restorer.running) return
     root.lastRestoredName = ""
     root.restoringName = name
     root.restoreEntriesFor = name
     root.restoreEntries = []
-    restorer.command = root.helperCommand.concat([closeFirst ? "replace-progress" : "restore-progress", name])
+    restorer.command = root.helperCommand.concat(
+      closeAddresses.length > 0 ? ["replace-progress", name].concat(closeAddresses) : ["restore-progress", name])
     restorer.running = true
   }
   function deleteLayout(name) { runMutation(["delete", name]) }
@@ -638,7 +640,7 @@ Panel {
         anchors.fill: parent
         opened: root.warnRestoreName !== ""
         layoutName: root.warnRestoreName
-        openApps: root.appSummary(root.warnOpenApps)
+        closingApps: root.appSummary(root.warnWindows.map(function(w) { return w.class }))
         foreground: root.bar ? root.bar.foreground : Commons.Color.foreground
         fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
         onOpenedChanged: if (opened) keyCatcher.forceActiveFocus()

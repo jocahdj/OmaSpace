@@ -590,19 +590,21 @@ cmd_restore() {
   launcher_dir="$(mktemp -d -- "$STATE_ROOT/launch.XXXXXX")" || die "Could not create launcher directory"
   launcher_dir_real="$STATE_DIR/${launcher_dir##*/}"
 
-  # Snapshot how many windows of each class already exist *before* touching
-  # anything, so an app that's already open isn't relaunched as a duplicate.
-  # This is consumed as a budget below: the Nth already-open window of a
-  # class satisfies the Nth entry asking for that class, so a layout with
-  # two "foot" entries on different workspaces still opens a second one once
-  # the one already-open foot has been credited to the first. Keys are the
-  # base64 class so any class string is a safe associative-array key.
-  local -A already_open=()
-  local cls_b64 cnt
-  while IFS=$'\t' read -r cls_b64 cnt; do
-    [[ -n "$cls_b64" && "$cnt" =~ ^[0-9]+$ ]] || continue
-    already_open["$cls_b64"]=$cnt
-  done < <(hyprctl clients -j 2>/dev/null | jq -r 'map(select(.mapped == true) | (.class // "")) | group_by(.) | .[] | [(.[0]|@base64), (length|tostring)] | @tsv')
+  # Snapshot which windows already exist *before* touching anything, so an app
+  # that's already open isn't relaunched as a duplicate. Consumed as a budget
+  # below: each open window satisfies one entry of its class. An entry is first
+  # matched with a window on its own workspace (open_here); only windows left
+  # over after that (open_elsewhere) satisfy entries for other workspaces.
+  # Otherwise a foot already in place on workspace 3 could be credited to a
+  # missing one on 2, and a second foot would open on 3. Keys use the base64
+  # class so any class string is a safe associative-array key.
+  local -A open_here=() open_elsewhere=()
+  local cls_b64 at cnt
+  while IFS=$'\t' read -r at cls_b64 cnt; do
+    [[ "$at" =~ ^-?[0-9]+$ && -n "$cls_b64" && "$cnt" =~ ^[0-9]+$ ]] || continue
+    open_here["$at:$cls_b64"]=$cnt
+    open_elsewhere["$cls_b64"]=$(( ${open_elsewhere[$cls_b64]:-0} + cnt ))
+  done < <(hyprctl clients -j 2>/dev/null | jq -r 'map(select(.mapped == true and (.class // "") != "")) | group_by([.workspace.id, .class]) | .[] | [(.[0].workspace.id|tostring), (.[0].class|@base64), (length|tostring)] | @tsv')
 
   local entries
   entries="$(jq -r 'to_entries[] as $e | $e.value[] | [$e.key, (.class|@base64), (.cmd|@json|@base64)] | @tsv' <<<"$ws_map")"
@@ -616,6 +618,18 @@ cmd_restore() {
     done <<<"$entries"
   fi
 
+  local -A in_place=()
+  idx=0
+  while IFS=$'\t' read -r ws class_b64 cmd_b64; do
+    [[ "$ws" =~ ^[0-9]{1,4}$ ]] || continue
+    idx=$((idx + 1))
+    if [[ "${open_here["$ws:$class_b64"]:-0}" -gt 0 ]]; then
+      open_here["$ws:$class_b64"]=$(( ${open_here["$ws:$class_b64"]} - 1 ))
+      open_elsewhere["$class_b64"]=$(( ${open_elsewhere["$class_b64"]} - 1 ))
+      in_place[$idx]=1
+    fi
+  done <<<"$entries"
+
   local launched=0 skipped=0
   local -a no_window=()
   idx=0
@@ -626,8 +640,8 @@ cmd_restore() {
     cmd_json="$(b64decode "$cmd_b64")"
     [[ -n "$class" && -n "$cmd_json" ]] || { progress "$idx" "$ws" "$class" failed; continue; }
 
-    if [[ "${already_open[$class_b64]:-0}" -gt 0 ]]; then
-      already_open["$class_b64"]=$(( already_open[$class_b64] - 1 ))
+    if [[ -n "${in_place[$idx]:-}" || "${open_elsewhere["$class_b64"]:-0}" -gt 0 ]]; then
+      [[ -n "${in_place[$idx]:-}" ]] || open_elsewhere["$class_b64"]=$(( ${open_elsewhere["$class_b64"]} - 1 ))
       skipped=$((skipped + 1))
       progress "$idx" "$ws" "$class" open
       continue
@@ -679,54 +693,70 @@ cmd_restore() {
   [[ ${#no_window[@]} -eq 0 ]]
 }
 
-# jq filter for the windows a layout covers: the same ones cmd_save records.
-# Windows on special workspaces (scratchpads) are not part of any layout, so
-# they are neither compared nor closed.
-readonly LAYOUT_WINDOWS_JQ='map(select(.mapped == true and .workspace.id >= 1 and (.class // "") != ""))'
+# jq program: from `hyprctl clients -j`, the open windows that do not belong in
+# layout $name of $state, i.e. what a restore has to close. For every app on
+# every workspace as many windows stay as the layout has there; the rest are
+# extra. Windows whose title is in the layout stay first, then the most
+# recently used. Windows on special workspaces (scratchpads) are not part of
+# any layout, so they are never listed.
+readonly EXTRA_WINDOWS_JQ='
+  ($state.layouts[$name] // {}) as $layout
+  | map(select(.mapped == true and .workspace.id >= 1 and (.class // "") != ""))
+  | group_by([.workspace.id, .class])
+  | map(
+      .[0] as $w
+      | ($layout[$w.workspace.id | tostring] // [] | map(select(.class == $w.class))) as $wanted
+      | sort_by([((.title as $t | $wanted | any(.title == $t)) | not), .focusHistoryID])
+      | .[($wanted | length):])
+  | add // []'
 
-# Compares the open windows with a saved layout, for the panel to decide
-# whether restoring needs a warning. Prints {"status": ..., "open": [class]}:
-#   same     the same apps are on the same workspaces
-#   empty    nothing is open, so there is nothing to lose
-#   differs  anything else
+extra_windows() {
+  local clients
+  clients="$(hyprctl clients -j 2>/dev/null)" || return 1
+  jq -c --arg name "$1" --argjson state "$STATE_JSON" "$EXTRA_WINDOWS_JQ" <<<"$clients"
+}
+
+# Prints the windows restoring a layout would close, [{class, address}], for
+# the panel to warn about. Empty when every open window belongs.
 cmd_check() {
   local name="${1:?Usage: window-layouts.sh check <name>}"
   validate_name "$name"
-  local clients
-  clients="$(hyprctl clients -j 2>/dev/null)" || exit 1
-  jq -c --arg name "$name" --argjson state "$STATE_JSON" '
-    ('"$LAYOUT_WINDOWS_JQ"' | map([.workspace.id, .class]) | sort) as $open
-    | ([$state.layouts[$name] // {} | to_entries[] | (.key | tonumber) as $ws | .value[] | [$ws, .class]] | sort) as $saved
-    | {
-        status: (if $open == $saved then "same" elif $open == [] then "empty" else "differs" end),
-        open: ($open | map(.[1]))
-      }' <<<"$clients"
+  local extra
+  extra="$(extra_windows "$name")" || exit 1
+  jq -c 'map({class, address})' <<<"$extra"
 }
 
-# Asks every window a layout covers to close, the way Super+W does, and waits
-# for them. Nothing is ever killed: an app that asks about unsaved work gets
-# up to 30s for an answer, and stays open if it is not given one.
-close_layout_windows() {
-  local clients batch pid i
-  clients="$(hyprctl clients -j 2>/dev/null | jq -c "$LAYOUT_WINDOWS_JQ")" || return 1
-  batch="$(jq -r 'map(.address | select(test("^0x[0-9a-f]+$")) | "dispatch hl.dsp.window.close({ window = \"address:\(.)\" })") | join(" ; ")' <<<"$clients")"
+# Asks windows that do not belong in layout $1 to close, the way Super+W does,
+# and waits for them. Only windows whose address is also in $2... (the ones the
+# user was warned about) are closed. Nothing is ever killed: an app that asks
+# about unsaved work gets up to 30s for an answer, and stays open if it is not
+# given one.
+close_extra_windows() {
+  local name="$1"; shift
+  local closing batch pid i now
+  closing="$(extra_windows "$name")" || return 1
+  closing="$(jq -c '($ARGS.positional) as $ok
+    | map(select(.address | test("^0x[0-9a-f]+$") and IN($ok[])))' --args -- "$@" <<<"$closing")" || return 1
+  batch="$(jq -r 'map("dispatch hl.dsp.window.close({ window = \"address:\(.address)\" })") | join(" ; ")' <<<"$closing")"
   [[ -n "$batch" ]] || return 0
   hyprctl --batch "$batch" >/dev/null 2>&1
 
   local left="[]"
   for (( i = 0; i < 150; i++ )); do
-    left="$(hyprctl clients -j 2>/dev/null | jq -c --argjson was "$clients" \
-      '($was | map(.address)) as $a | map(select(.mapped == true and (.address | IN($a[]))))')"
+    now="$(hyprctl clients -j 2>/dev/null)" || now="[]"
+    left="$(jq -c --argjson was "$closing" \
+      '($was | map(.address)) as $a | map(select(.mapped == true and (.address | IN($a[]))))' <<<"$now")"
     [[ "$left" == "[]" ]] && break
     sleep 0.2
   done
 
   # An app can outlive its window while it saves its state, and refuses to
-  # start again until it is done (Firefox does). Give those that closed a few
-  # seconds to exit; ones that stay running in the background are left alone.
+  # start again until it is done (Firefox does). Give those that have no
+  # window left a few seconds to exit; ones that stay running in the
+  # background are left alone.
   local -a pids=()
-  mapfile -t pids < <(jq -r --argjson left "${left:-[]}" \
-    '[.[].pid] - [$left[].pid] | unique | .[] | select(. > 1)' <<<"$clients")
+  mapfile -t pids < <(jq -r --argjson now "$now" \
+    '[.[].pid] - [$now[].pid] | unique | .[] | select(. > 1)' <<<"$closing")
   for (( i = 0; i < 25; i++ )); do
     local running=0
     for pid in "${pids[@]}"; do
@@ -741,18 +771,20 @@ close_layout_windows() {
   fi
 }
 
-# Closes what is open, then restores. Only the panel calls this, after the
-# user has answered Yes to its warning.
+# Closes the windows that don't belong, then restores. Only the panel calls
+# this, after the user has answered Yes to its warning, with the addresses of
+# the windows the warning listed.
 cmd_replace() {
-  local name="${1:?Usage: window-layouts.sh replace-progress <name>}"
+  local name="${1:?Usage: window-layouts.sh replace-progress <name> <address>...}"
   validate_name "$name"
+  shift
   # Never close anything for a layout that can't be restored afterwards.
   if ! jq -e --arg n "$name" '.layouts | has($n)' <<<"$STATE_JSON" >/dev/null; then
     notify "Layout '$name' not found"
     exit 1
   fi
   echo closing
-  close_layout_windows || die "Could not read the open windows; nothing was closed"
+  close_extra_windows "$name" "$@" || die "Could not read the open windows; nothing was closed"
   echo restoring
   cmd_restore "$name"
 }
