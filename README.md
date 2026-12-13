@@ -79,11 +79,14 @@ Beyond that:
   `/bin/bash --noprofile --norc -p -- window-layouts.sh ...` with the process
   environment cleared and only an allowlist passed through: `PATH` pinned to
   `/usr/bin`, `LC_ALL`, `HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`,
-  `HYPRLAND_INSTANCE_SIGNATURE`, `DBUS_SESSION_BUS_ADDRESS` and
-  `WAYLAND_DISPLAY`. The generated boot hook re-execs the helper the same way
+  `HYPRLAND_INSTANCE_SIGNATURE`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`,
+  and the session's `XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP` and `DISPLAY`
+  (restored apps need these to pick their display server). The generated boot hook re-execs the helper the same way
   through `/usr/bin/env -i`. The script's `#!/bin/bash -p` shebang makes Bash
   ignore `BASH_ENV`, `SHELLOPTS` and inherited functions if it is ever run
-  directly. Generated launchers also use `/usr/bin/env -i` with this allowlist.
+  directly. Generated launchers also use `/usr/bin/env -i` with this allowlist,
+  and start each app through `uwsm-app` (when installed) so it gets its own
+  systemd scope, like apps Omarchy launches itself.
 - **Descriptor-relative state hierarchy.** State lives in
   `~/.local/state/omarchy/omaspace/`. The helper walks that path from `/` one
   component at a time through open directory descriptors
