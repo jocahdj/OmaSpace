@@ -96,7 +96,8 @@ def main():
         allow = {key: os.environ[key] for key in (
             "HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE",
             "HYPRLAND_INSTANCE_SIGNATURE", "DBUS_SESSION_BUS_ADDRESS",
-            "WAYLAND_DISPLAY") if key in os.environ}
+            "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "DISPLAY")
+            if key in os.environ}
         allow.update(PATH="/usr/bin", LC_ALL="C.UTF-8")
         os.execve("/bin/bash", ["/bin/bash", "--noprofile", "--norc", "-p",
                   "--", sys.argv[3], "--state-fds", str(fd), str(parent),

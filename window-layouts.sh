@@ -399,15 +399,27 @@ tokenize_words() {
 # @sh quoting (see cmd_restore for why this crosses the Lua/shell boundary).
 # $cmd_json comes from the validated document.
 build_launcher() {
-  local launcher="$1" cmd_json="$2"
+  local launcher="$1" cmd_json="$2" log_file="${3:-}"
   local -a env_allow=(PATH=/usr/bin LC_ALL=C.UTF-8)
   local v env_json
-  for v in HOME XDG_STATE_HOME XDG_RUNTIME_DIR XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY; do
+  for v in HOME XDG_STATE_HOME XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DISPLAY HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY; do
     if [[ -n "${!v:-}" ]]; then env_allow+=("$v=${!v}"); fi
   done
   env_json="$(printf '%s\0' "${env_allow[@]}" | jq -R -s -c 'split("\u0000")[:-1]')" || return 1
-  jq -r --argjson env "$env_json" \
-    '"#!/bin/bash -p\nexec /usr/bin/env -i -- " + (($env + .) | map(@sh) | join(" "))' \
+  # Launch through uwsm-app, the same way Omarchy launches its own apps, so
+  # every restored app gets its own systemd scope instead of running directly
+  # inside Hyprland's service (Electron apps such as Heroic could die during
+  # startup when exec'd straight from Hyprland). uwsm-app execs the command
+  # in this same process, so the cleared environment above still applies.
+  # Falls back to a direct exec where uwsm-app is not installed.
+  local wrap_json='[]'
+  if [[ -x /usr/bin/uwsm-app ]]; then wrap_json='["/usr/bin/uwsm-app","--"]'; fi
+  # With a log file, the app's stdout/stderr go there (truncated per launch),
+  # so an app that dies on startup leaves its reason behind.
+  jq -r --argjson env "$env_json" --argjson wrap "$wrap_json" --arg log "$log_file" \
+    '"#!/bin/bash -p\n"
+     + (if $log != "" then "exec >" + ($log | @sh) + " 2>&1\n" else "" end)
+     + "exec /usr/bin/env -i -- " + (($env + $wrap + .) | map(@sh) | join(" "))' \
     <<<"$cmd_json" >"$launcher" || return 1
   chmod 700 -- "$launcher"
 }
@@ -526,6 +538,16 @@ cmd_save() {
   notify "Saved '$name' ($count windows across $ws_count workspaces)"
 }
 
+# With RESTORE_PROGRESS set (the panel's `restore-progress`), restore prints
+# one line per layout entry as its state changes, for the panel to show:
+#   <index> TAB <workspace> TAB <class> TAB pending|opening|opened|failed|open
+# and sends no notification, since the panel is already showing the result.
+RESTORE_PROGRESS=""
+progress() {
+  [[ -n "$RESTORE_PROGRESS" ]] || return 0
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$(tr -d '\t\n\r' <<<"$3")" "$4"
+}
+
 cmd_restore() {
   local name="${1:?Usage: window-layouts.sh restore <name>}"
   validate_name "$name"
@@ -539,6 +561,16 @@ cmd_restore() {
   if [[ -z "$ws_map" ]]; then
     notify "Layout '$name' not found"
     exit 1
+  fi
+
+  # Per-app output logs from the most recent restore, replaced each time:
+  # $STATE_DIR/logs/<n>-<class>.log. Created through the verified state
+  # directory descriptor like everything else here.
+  local logs_dir="" logs_dir_real=""
+  rm -rf -- "$STATE_ROOT/logs" 2>/dev/null
+  if mkdir -m 700 -- "$STATE_ROOT/logs" 2>/dev/null; then
+    logs_dir="$STATE_ROOT/logs"
+    logs_dir_real="$STATE_DIR/logs"
   fi
 
   # This Hyprland build routes `hyprctl dispatch exec ...` through a Lua
@@ -558,37 +590,71 @@ cmd_restore() {
   launcher_dir="$(mktemp -d -- "$STATE_ROOT/launch.XXXXXX")" || die "Could not create launcher directory"
   launcher_dir_real="$STATE_DIR/${launcher_dir##*/}"
 
-  # Snapshot how many windows of each class already exist *before* touching
-  # anything, so an app that's already open isn't relaunched as a duplicate.
-  # This is consumed as a budget below: the Nth already-open window of a
-  # class satisfies the Nth entry asking for that class, so a layout with
-  # two "foot" entries on different workspaces still opens a second one once
-  # the one already-open foot has been credited to the first. Keys are the
-  # base64 class so any class string is a safe associative-array key.
-  local -A already_open=()
-  local cls_b64 cnt
-  while IFS=$'\t' read -r cls_b64 cnt; do
-    [[ -n "$cls_b64" && "$cnt" =~ ^[0-9]+$ ]] || continue
-    already_open["$cls_b64"]=$cnt
-  done < <(hyprctl clients -j 2>/dev/null | jq -r 'map(select(.mapped == true) | (.class // "")) | group_by(.) | .[] | [(.[0]|@base64), (length|tostring)] | @tsv')
+  # Snapshot which windows already exist *before* touching anything, so an app
+  # that's already open isn't relaunched as a duplicate. Consumed as a budget
+  # below: each open window satisfies one entry of its class. An entry is first
+  # matched with a window on its own workspace (open_here); only windows left
+  # over after that (open_elsewhere) satisfy entries for other workspaces.
+  # Otherwise a foot already in place on workspace 3 could be credited to a
+  # missing one on 2, and a second foot would open on 3. Keys use the base64
+  # class so any class string is a safe associative-array key.
+  local -A open_here=() open_elsewhere=()
+  local cls_b64 at cnt
+  while IFS=$'\t' read -r at cls_b64 cnt; do
+    [[ "$at" =~ ^-?[0-9]+$ && -n "$cls_b64" && "$cnt" =~ ^[0-9]+$ ]] || continue
+    open_here["$at:$cls_b64"]=$cnt
+    open_elsewhere["$cls_b64"]=$(( ${open_elsewhere[$cls_b64]:-0} + cnt ))
+  done < <(hyprctl clients -j 2>/dev/null | jq -r 'map(select(.mapped == true and (.class // "") != "")) | group_by([.workspace.id, .class]) | .[] | [(.[0].workspace.id|tostring), (.[0].class|@base64), (length|tostring)] | @tsv')
 
-  local launched=0 skipped=0
-  local ws class_b64 cmd_b64 class cmd_json
+  local entries
+  entries="$(jq -r 'to_entries[] as $e | $e.value[] | [$e.key, (.class|@base64), (.cmd|@json|@base64)] | @tsv' <<<"$ws_map")"
+
+  local idx=0 ws class_b64 cmd_b64 class cmd_json
+  if [[ -n "$RESTORE_PROGRESS" ]]; then
+    while IFS=$'\t' read -r ws class_b64 cmd_b64; do
+      [[ "$ws" =~ ^[0-9]{1,4}$ ]] || continue
+      idx=$((idx + 1))
+      progress "$idx" "$ws" "$(b64decode "$class_b64")" pending
+    done <<<"$entries"
+  fi
+
+  local -A in_place=()
+  idx=0
   while IFS=$'\t' read -r ws class_b64 cmd_b64; do
     [[ "$ws" =~ ^[0-9]{1,4}$ ]] || continue
+    idx=$((idx + 1))
+    if [[ "${open_here["$ws:$class_b64"]:-0}" -gt 0 ]]; then
+      open_here["$ws:$class_b64"]=$(( ${open_here["$ws:$class_b64"]} - 1 ))
+      open_elsewhere["$class_b64"]=$(( ${open_elsewhere["$class_b64"]} - 1 ))
+      in_place[$idx]=1
+    fi
+  done <<<"$entries"
+
+  local launched=0 skipped=0
+  local -a no_window=()
+  idx=0
+  while IFS=$'\t' read -r ws class_b64 cmd_b64; do
+    [[ "$ws" =~ ^[0-9]{1,4}$ ]] || continue
+    idx=$((idx + 1))
     class="$(b64decode "$class_b64")"
     cmd_json="$(b64decode "$cmd_b64")"
-    [[ -n "$class" && -n "$cmd_json" ]] || continue
+    [[ -n "$class" && -n "$cmd_json" ]] || { progress "$idx" "$ws" "$class" failed; continue; }
 
-    if [[ "${already_open[$class_b64]:-0}" -gt 0 ]]; then
-      already_open["$class_b64"]=$(( already_open[$class_b64] - 1 ))
+    if [[ -n "${in_place[$idx]:-}" || "${open_elsewhere["$class_b64"]:-0}" -gt 0 ]]; then
+      [[ -n "${in_place[$idx]:-}" ]] || open_elsewhere["$class_b64"]=$(( ${open_elsewhere["$class_b64"]} - 1 ))
       skipped=$((skipped + 1))
+      progress "$idx" "$ws" "$class" open
       continue
     fi
 
     local n=$((launched + 1))
-    build_launcher "$launcher_dir/$n.sh" "$cmd_json" || continue
+    local log_real=""
+    if [[ -n "$logs_dir_real" ]]; then
+      log_real="$logs_dir_real/$n-$(tr -c 'A-Za-z0-9._-' '_' <<<"$class" | head -c 64).log"
+    fi
+    build_launcher "$launcher_dir/$n.sh" "$cmd_json" "$log_real" || { progress "$idx" "$ws" "$class" failed; continue; }
     launched=$n
+    progress "$idx" "$ws" "$class" opening
 
     local launcher_real
     launcher_real="$(lua_escape "$(printf '%q' "$launcher_dir_real/$n.sh")")"
@@ -598,9 +664,14 @@ cmd_restore() {
 
     apply_temp_workspace_rule "$class" "$ws"
     hyprctl eval "hl.exec_cmd('[workspace $ws silent] $launcher_real')" >/dev/null 2>&1
-    wait_for_new_window_of_class "$class" "$before"
+    if wait_for_new_window_of_class "$class" "$before"; then
+      progress "$idx" "$ws" "$class" opened
+    else
+      no_window+=("$class")
+      progress "$idx" "$ws" "$class" failed
+    fi
     clear_temp_workspace_rule
-  done < <(jq -r 'to_entries[] as $e | $e.value[] | [$e.key, (.class|@base64), (.cmd|@json|@base64)] | @tsv' <<<"$ws_map")
+  done <<<"$entries"
 
   # Give Hyprland a few seconds to spawn every launcher before removing them.
   # The background subshell inherits the state directory descriptor, so the
@@ -608,11 +679,114 @@ cmd_restore() {
   (sleep 10 && rm -rf -- "$launcher_dir") >/dev/null 2>&1 &
   disown
 
-  if [[ "$skipped" -gt 0 ]]; then
-    notify "Restored '$name' ($launched opened, $skipped already open)"
-  else
-    notify "Restored '$name' ($launched windows)"
+  local opened=$((launched - ${#no_window[@]}))
+  local summary="Restored '$name' ($opened opened"
+  [[ "$skipped" -gt 0 ]] && summary+=", $skipped already open"
+  summary+=")"
+  if [[ ${#no_window[@]} -gt 0 ]]; then
+    local joined
+    joined="$(printf '%s, ' "${no_window[@]}")"
+    summary+=". Didn't open: ${joined%, }"
   fi
+  [[ -n "$RESTORE_PROGRESS" ]] || notify "$summary"
+  # Exit status tells the panel whether everything came up.
+  [[ ${#no_window[@]} -eq 0 ]]
+}
+
+# jq program: from `hyprctl clients -j`, the open windows that do not belong in
+# layout $name of $state, i.e. what a restore has to close. For every app on
+# every workspace as many windows stay as the layout has there; the rest are
+# extra. Windows whose title is in the layout stay first, then the most
+# recently used. Windows on special workspaces (scratchpads) are not part of
+# any layout, so they are never listed.
+readonly EXTRA_WINDOWS_JQ='
+  ($state.layouts[$name] // {}) as $layout
+  | map(select(.mapped == true and .workspace.id >= 1 and (.class // "") != ""))
+  | group_by([.workspace.id, .class])
+  | map(
+      .[0] as $w
+      | ($layout[$w.workspace.id | tostring] // [] | map(select(.class == $w.class))) as $wanted
+      | sort_by([((.title as $t | $wanted | any(.title == $t)) | not), .focusHistoryID])
+      | .[($wanted | length):])
+  | add // []'
+
+extra_windows() {
+  local clients
+  clients="$(hyprctl clients -j 2>/dev/null)" || return 1
+  jq -c --arg name "$1" --argjson state "$STATE_JSON" "$EXTRA_WINDOWS_JQ" <<<"$clients"
+}
+
+# Prints the windows restoring a layout would close, [{class, address}], for
+# the panel to warn about. Empty when every open window belongs.
+cmd_check() {
+  local name="${1:?Usage: window-layouts.sh check <name>}"
+  validate_name "$name"
+  local extra
+  extra="$(extra_windows "$name")" || exit 1
+  jq -c 'map({class, address})' <<<"$extra"
+}
+
+# Asks windows that do not belong in layout $1 to close, the way Super+W does,
+# and waits for them. Only windows whose address is also in $2... (the ones the
+# user was warned about) are closed. Nothing is ever killed: an app that asks
+# about unsaved work gets up to 30s for an answer, and stays open if it is not
+# given one.
+close_extra_windows() {
+  local name="$1"; shift
+  local closing batch pid i now
+  closing="$(extra_windows "$name")" || return 1
+  closing="$(jq -c '($ARGS.positional) as $ok
+    | map(select(.address | test("^0x[0-9a-f]+$") and IN($ok[])))' --args -- "$@" <<<"$closing")" || return 1
+  batch="$(jq -r 'map("dispatch hl.dsp.window.close({ window = \"address:\(.address)\" })") | join(" ; ")' <<<"$closing")"
+  [[ -n "$batch" ]] || return 0
+  hyprctl --batch "$batch" >/dev/null 2>&1
+
+  local left="[]"
+  for (( i = 0; i < 150; i++ )); do
+    now="$(hyprctl clients -j 2>/dev/null)" || now="[]"
+    left="$(jq -c --argjson was "$closing" \
+      '($was | map(.address)) as $a | map(select(.mapped == true and (.address | IN($a[]))))' <<<"$now")"
+    [[ "$left" == "[]" ]] && break
+    sleep 0.2
+  done
+
+  # An app can outlive its window while it saves its state, and refuses to
+  # start again until it is done (Firefox does). Give those that have no
+  # window left a few seconds to exit; ones that stay running in the
+  # background are left alone.
+  local -a pids=()
+  mapfile -t pids < <(jq -r --argjson now "$now" \
+    '[.[].pid] - [$now[].pid] | unique | .[] | select(. > 1)' <<<"$closing")
+  for (( i = 0; i < 25; i++ )); do
+    local running=0
+    for pid in "${pids[@]}"; do
+      kill -0 "$pid" 2>/dev/null && running=1
+    done
+    (( running )) || break
+    sleep 0.2
+  done
+
+  if [[ -n "$left" && "$left" != "[]" ]]; then
+    notify "Still open: $(jq -r 'map(.class | gsub("[<>&]"; "")) | unique | join(", ")' <<<"$left")"
+  fi
+}
+
+# Closes the windows that don't belong, then restores. Only the panel calls
+# this, after the user has answered Yes to its warning, with the addresses of
+# the windows the warning listed.
+cmd_replace() {
+  local name="${1:?Usage: window-layouts.sh replace-progress <name> <address>...}"
+  validate_name "$name"
+  shift
+  # Never close anything for a layout that can't be restored afterwards.
+  if ! jq -e --arg n "$name" '.layouts | has($n)' <<<"$STATE_JSON" >/dev/null; then
+    notify "Layout '$name' not found"
+    exit 1
+  fi
+  echo closing
+  close_extra_windows "$name" "$@" || die "Could not read the open windows; nothing was closed"
+  echo restoring
+  cmd_restore "$name"
 }
 
 cmd_delete() {
@@ -648,7 +822,7 @@ script=$script_q
 owner="\$(/usr/bin/stat -c %u -- "\$script" 2>/dev/null)" || exit 0
 [[ "\$owner" == "\$EUID" || "\$owner" == "0" ]] || exit 0
 env_allow=(PATH=/usr/bin LC_ALL=C.UTF-8)
-for v in HOME XDG_STATE_HOME XDG_RUNTIME_DIR XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY; do
+for v in HOME XDG_STATE_HOME XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DISPLAY HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY; do
   if [[ -n "\${!v:-}" ]]; then env_allow+=("\$v=\${!v}"); fi
 done
 exec /usr/bin/env -i "\${env_allow[@]}" /bin/bash --noprofile --norc -p -- "\$script" restore-boot
@@ -732,12 +906,15 @@ load_state
 case "${1:-}" in
   save) shift; cmd_save "$@" ;;
   restore) shift; cmd_restore "$@" ;;
+  restore-progress) shift; RESTORE_PROGRESS=1; cmd_restore "$@" ;;
+  check) shift; cmd_check "$@" ;;
+  replace-progress) shift; RESTORE_PROGRESS=1; cmd_replace "$@" ;;
   delete) shift; cmd_delete "$@" ;;
   set-boot) shift; cmd_set_boot "$@" ;;
   restore-boot) shift; cmd_restore_boot "$@" ;;
   list) shift; cmd_list ;;
   *)
-    echo "Usage: $(basename -- "$0") {save|restore|delete|set-boot|restore-boot|list} [name]" >&2
+    echo "Usage: $(basename -- "$0") {save|restore|restore-progress|check|replace-progress|delete|set-boot|restore-boot|list} [name]" >&2
     exit 1
     ;;
 esac

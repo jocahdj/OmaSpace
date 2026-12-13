@@ -46,6 +46,11 @@ Panel {
   //   HYPRLAND_INSTANCE_SIGNATURE
   //   DBUS_SESSION_BUS_ADDRESS,      let notifications reach the session
   //   WAYLAND_DISPLAY
+  //   XDG_SESSION_TYPE,              tell restored apps which display
+  //   XDG_CURRENT_DESKTOP, DISPLAY   server to use (without them, Electron
+  //                                  apps fall back to X11 and exit)
+  // Keep in step with the allowlists in window-layouts.sh and state-store.py:
+  // a variable missing from any of them never reaches restored apps.
   readonly property var helperEnvironment: ({
     PATH: "/usr/bin",
     LC_ALL: "C.UTF-8",
@@ -54,7 +59,10 @@ Panel {
     XDG_RUNTIME_DIR: null,
     HYPRLAND_INSTANCE_SIGNATURE: null,
     DBUS_SESSION_BUS_ADDRESS: null,
-    WAYLAND_DISPLAY: null
+    WAYLAND_DISPLAY: null,
+    XDG_SESSION_TYPE: null,
+    XDG_CURRENT_DESKTOP: null,
+    DISPLAY: null
   })
 
   // Upper bound on `list` output the panel will parse. The helper reads at
@@ -128,14 +136,104 @@ Panel {
     runMutation(["save", name])
   }
 
-  // Restore can take several seconds (it waits for each window) and does not
-  // change state, so it runs detached with the same fixed shell/environment.
-  function restoreLayout(name) {
-    Quickshell.execDetached({
-      command: root.helperCommand.concat(["restore", name]),
-      clearEnvironment: true,
-      environment: root.helperEnvironment
-    })
+  // Restore can take several seconds (it waits for each window), so it runs
+  // as a tracked process: the row's button spins while it runs, then shows
+  // the outcome briefly. The helper also posts a progress notification.
+  property string restoringName: ""
+  property string lastRestoredName: ""
+  property bool lastRestoreOk: true
+  // Live per-app status of the current/last restore, shown under that
+  // layout's row: [{ idx, ws, cls, status }], status one of
+  // pending | opening | opened | failed | open (already open, skipped).
+  property string restoreEntriesFor: ""
+  property var restoreEntries: []
+  readonly property var restoreGroups: {
+    var groups = [], at = {}
+    for (var i = 0; i < root.restoreEntries.length; i++) {
+      var e = root.restoreEntries[i]
+      if (!(e.ws in at)) { at[e.ws] = groups.length; groups.push({ ws: e.ws, items: [] }) }
+      groups[at[e.ws]].items.push(e)
+    }
+    return groups
+  }
+  // True while a confirmed restore waits for the open apps to close.
+  property bool closingApps: false
+  function onRestoreLine(line) {
+    if (line === "closing" || line === "restoring") {
+      root.closingApps = line === "closing"
+      return
+    }
+    var parts = String(line).split("\t")
+    if (parts.length !== 4) return
+    var idx = parseInt(parts[0], 10)
+    if (!(idx > 0)) return
+    var entry = { idx: idx, ws: parts[1], cls: parts[2], status: parts[3] }
+    var next = root.restoreEntries.slice()
+    var found = false
+    for (var i = 0; i < next.length; i++) {
+      if (next[i].idx === idx) { next[i] = entry; found = true; break }
+    }
+    if (!found) next.push(entry)
+    root.restoreEntries = next
+  }
+
+  // Restore first asks the helper which open windows don't belong in the
+  // layout. If there are any, the warning lists them: Yes closes those and
+  // restores, No does nothing. If there are none, nothing has to close and it
+  // restores straight away.
+  property string checkingName: ""
+  property string warnRestoreName: ""
+  property var warnWindows: []
+  function requestRestore(name) {
+    if (restorer.running || checker.running) return
+    root.checkingName = name
+    checker.command = root.helperCommand.concat(["check", name])
+    checker.running = true
+  }
+  function onRestoreChecked(raw) {
+    var name = root.checkingName
+    root.checkingName = ""
+    // The panel was closed while checking: the click no longer stands.
+    if (!name || !root.opened) return
+    var result = null
+    if (raw.length <= root.maxListBytes) {
+      try { result = JSON.parse(raw) } catch (e) { result = null }
+    }
+    if (Array.isArray(result) && result.length > 0) {
+      root.warnWindows = result
+      root.warnRestoreName = name
+    } else {
+      // Also when the check failed: a plain restore never closes anything.
+      root.restoreLayout(name, [])
+    }
+  }
+  function confirmRestore() {
+    var name = root.warnRestoreName
+    root.cancelRestore()
+    if (name) root.restoreLayout(name, root.warnWindows.map(function(w) { return String(w.address) }))
+  }
+  function cancelRestore() { root.warnRestoreName = "" }
+  // "foot ×3, firefox"
+  function appSummary(classes) {
+    var counts = {}, order = []
+    for (var i = 0; i < classes.length; i++) {
+      var c = String(classes[i])
+      if (!Object.prototype.hasOwnProperty.call(counts, c)) { counts[c] = 0; order.push(c) }
+      counts[c]++
+    }
+    return order.map(function(c) { return counts[c] > 1 ? c + " ×" + counts[c] : c }).join(", ")
+  }
+
+  // Closes the windows at these addresses first, if any.
+  function restoreLayout(name, closeAddresses) {
+    if (restorer.running) return
+    root.lastRestoredName = ""
+    root.restoringName = name
+    root.restoreEntriesFor = name
+    root.restoreEntries = []
+    restorer.command = root.helperCommand.concat(
+      closeAddresses.length > 0 ? ["replace-progress", name].concat(closeAddresses) : ["restore-progress", name])
+    restorer.running = true
   }
   function deleteLayout(name) { runMutation(["delete", name]) }
   function setBootLayout(name) { runMutation(["set-boot", name]) }
@@ -177,45 +275,78 @@ Panel {
     }
   }
 
-  onOpenedChanged: if (root.opened) root.refresh()
+  Process {
+    id: checker
+    clearEnvironment: true
+    environment: root.helperEnvironment
+    stdout: StdioCollector {
+      onStreamFinished: root.onRestoreChecked(this.text)
+    }
+  }
+
+  Process {
+    id: restorer
+    clearEnvironment: true
+    environment: root.helperEnvironment
+    stdout: SplitParser {
+      onRead: function(data) { root.onRestoreLine(data) }
+    }
+    onExited: function(exitCode) {
+      root.lastRestoreOk = exitCode === 0
+      root.lastRestoredName = root.restoringName
+      root.restoringName = ""
+      root.closingApps = false
+      restoreResultTimer.restart()
+    }
+  }
+
+  Timer {
+    id: restoreResultTimer
+    interval: 4000
+    onTriggered: root.lastRestoredName = ""
+  }
+
+  onOpenedChanged: {
+    if (root.opened) {
+      root.refresh()
+      return
+    }
+    root.cancelRestore()
+    if (!restorer.running) {
+      // The last restore's status stays until the panel is closed.
+      root.restoreEntriesFor = ""
+      root.restoreEntries = []
+    }
+  }
   Component.onCompleted: root.refresh()
 
-  // A small fan of three slanted, solid rounded rectangles — like pages of
-  // an open book — standing in for the app's "OmaSpace" bar icon instead of
-  // a plain Unicode glyph. Each of the back two pages carries a thin border
-  // in the bar's own background color, which is what makes it read as a
-  // separate page peeking out from behind the one on top rather than a
-  // single blurred blob — a plain foreground-colored outline is too subtle
-  // at 18px. Colors track the bar's live theme.
+  // A tiled layout: one main window with two stacked beside it. The panes are
+  // separated by real gaps, not borders in the bar's background color, so the
+  // icon stays readable on a transparent bar. Drawn on a 16-unit grid and
+  // rounded to whole pixels to keep the edges sharp.
   Component {
-    id: layersIcon
+    id: tiledIcon
 
     Item {
       id: iconRoot
       // No anchors: BarIconContent hands an unsized wrapper its icon canvas.
-      readonly property color inkColor: root.bar ? root.bar.foreground : "white"
-      readonly property color gapColor: root.bar ? root.bar.background : "black"
+      readonly property real unit: Math.min(width, height) / 16
 
       Repeater {
         model: [
-          { angle: -22, dx: -0.16, dy: -0.12, fade: 0.5 },
-          { angle: -3, dx: 0.02, dy: 0.02, fade: 0.75 },
-          { angle: 20, dx: 0.17, dy: 0.13, fade: 1.0 }
+          { left: 2, top: 2, right: 8, bottom: 14 },
+          { left: 10, top: 2, right: 14, bottom: 7 },
+          { left: 10, top: 9, right: 14, bottom: 14 }
         ]
 
         Rectangle {
           required property var modelData
-          required property int index
-          width: iconRoot.width * 0.54
-          height: iconRoot.height * 0.72
-          radius: Math.min(width, height) * 0.22
-          color: Qt.rgba(iconRoot.inkColor.r, iconRoot.inkColor.g, iconRoot.inkColor.b, modelData.fade)
-          border.width: index < 2 ? Math.max(1, iconRoot.width * 0.09) : 0
-          border.color: iconRoot.gapColor
-          x: (iconRoot.width - width) / 2 + modelData.dx * iconRoot.width
-          y: (iconRoot.height - height) / 2 + modelData.dy * iconRoot.height
-          rotation: modelData.angle
-          z: index
+          x: Math.round(modelData.left * iconRoot.unit)
+          y: Math.round(modelData.top * iconRoot.unit)
+          width: Math.round(modelData.right * iconRoot.unit) - x
+          height: Math.round(modelData.bottom * iconRoot.unit) - y
+          radius: 1.2 * iconRoot.unit
+          color: root.bar ? root.bar.foreground : "white"
         }
       }
     }
@@ -225,7 +356,7 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    iconComponent: layersIcon
+    iconComponent: tiledIcon
     onPressed: function(b) { root.toggle() }
   }
 
@@ -237,12 +368,17 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(400))
-    contentHeight: panel.fittedContentHeight(contentColumn.implicitHeight, Style.space(560))
+    contentHeight: panel.fittedContentHeight(
+      Math.max(contentColumn.implicitHeight, restoreWarning.opened ? restoreWarning.neededHeight : 0), Style.space(560))
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      onCloseRequested: root.close()
+      // While the warning is up the keys belong to it; Escape means No.
+      onCloseRequested: restoreWarning.opened ? root.cancelRestore() : root.close()
+      onMoveRequested: function(dx, dy) { if (restoreWarning.opened) restoreWarning.toggleChoice() }
+      onTabRequested: function(direction) { if (restoreWarning.opened) restoreWarning.toggleChoice() }
+      onActivateRequested: function(modifiers) { if (restoreWarning.opened) restoreWarning.activate() }
 
       ScrollView {
         id: scrollArea
@@ -369,11 +505,21 @@ Panel {
 
                 Button {
                   id: restoreBtn
-                  text: "Restore"
-                  background: "#2e7d32"
+                  readonly property bool busy: root.restoringName === layoutRow.layoutName
+                  readonly property bool showResult: root.lastRestoredName === layoutRow.layoutName
+                  text: busy ? (root.closingApps ? "Closing…" : "Restoring…")
+                    : showResult ? (root.lastRestoreOk ? "Restored" : "Check")
+                    : "Restore"
+                  iconText: busy ? "󰑐" : showResult ? (root.lastRestoreOk ? "󰄬" : "󰀦") : ""
+                  iconSpinning: busy
+                  enabled: root.restoringName === "" && root.checkingName === ""
+                  opacity: enabled || busy ? 1 : 0.5
+                  tooltipText: showResult && !root.lastRestoreOk
+                    ? "Some apps didn't open a window — see the notification" : ""
+                  background: showResult && !root.lastRestoreOk ? "#b26a00" : "#2e7d32"
                   foreground: "#ffffff"
-                  accent: "#2e7d32"
-                  onClicked: root.restoreLayout(layoutRow.layoutName)
+                  accent: background
+                  onClicked: root.requestRestore(layoutRow.layoutName)
                 }
 
                 PanelActionButton {
@@ -386,7 +532,11 @@ Panel {
                 }
               }
 
+              readonly property bool showStatus: root.restoreEntriesFor === layoutName
+                && root.restoreEntries.length > 0
+
               Text {
+                visible: !layoutRow.showStatus
                 textFormat: Text.PlainText
                 text: root.workspaceSummary(layoutRow.layoutName)
                 color: Qt.darker(root.bar.foreground, 1.5)
@@ -394,6 +544,80 @@ Panel {
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.WordWrap
                 width: parent.width
+              }
+
+              // Restore status: one line per workspace, each app with an
+              // icon for where it is (waiting, opening, opened, failed,
+              // already open).
+              Repeater {
+                model: layoutRow.showStatus ? root.restoreGroups : []
+
+                Flow {
+                  id: wsLine
+                  required property var modelData
+                  width: layoutRow.width
+                  spacing: Style.spacing.sm
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "WS " + wsLine.modelData.ws
+                    color: Qt.darker(root.bar.foreground, 1.5)
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+
+                  Repeater {
+                    model: wsLine.modelData.items
+
+                    Row {
+                      id: appItem
+                      required property var modelData
+                      readonly property string status: modelData.status
+                      readonly property color tint: status === "failed" ? root.bar.urgent
+                        : status === "opened" ? Commons.Color.accent
+                        : status === "pending" || status === "open" ? Qt.darker(root.bar.foreground, 1.5)
+                        : root.bar.foreground
+                      spacing: Style.spacing.xs
+
+                      Text {
+                        id: statusGlyph
+                        anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText
+                        text: appItem.status === "opening" ? "󰑐"
+                          : appItem.status === "opened" ? "󰄬"
+                          : appItem.status === "failed" ? "󰅖"
+                          : appItem.status === "open" ? "󰄲"
+                          : "󰔟"
+                        color: appItem.tint
+                        font.family: root.bar.fontFamily
+                        font.pixelSize: Style.font.caption
+                        transformOrigin: Item.Center
+                        rotation: 0
+
+                        RotationAnimation on rotation {
+                          from: 0
+                          to: 360
+                          duration: Style.duration(900)
+                          loops: Animation.Infinite
+                          running: appItem.status === "opening" && !Style.reduceMotion
+                          onRunningChanged: if (!running) statusGlyph.rotation = 0
+                        }
+                      }
+
+                      Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText
+                        text: appItem.modelData.cls
+                          + (appItem.status === "open" ? " (already open)"
+                             : appItem.status === "failed" ? " (didn't open)" : "")
+                        color: appItem.tint
+                        font.family: root.bar.fontFamily
+                        font.pixelSize: Style.font.caption
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -409,6 +633,19 @@ Panel {
         foreground: root.bar.foreground
         onCanceled: root.cancelDelete()
         onConfirmed: root.confirmDelete()
+      }
+
+      RestoreWarning {
+        id: restoreWarning
+        anchors.fill: parent
+        opened: root.warnRestoreName !== ""
+        layoutName: root.warnRestoreName
+        closingApps: root.appSummary(root.warnWindows.map(function(w) { return w.class }))
+        foreground: root.bar ? root.bar.foreground : Commons.Color.foreground
+        fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+        onOpenedChanged: if (opened) keyCatcher.forceActiveFocus()
+        onCanceled: root.cancelRestore()
+        onConfirmed: root.confirmRestore()
       }
     }
   }
