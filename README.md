@@ -126,6 +126,10 @@ Beyond that:
 - **No direct state access from QML.** The panel never opens or watches the
   state file. It runs `window-layouts.sh list` under the same fixed shell and
   environment, and parses at most 2 MiB of its output.
+- **Bounded app logs.** The first 64 KiB each restored app prints is kept in
+  `~/.local/state/omarchy/omaspace/logs/` (replaced on every restore) to show
+  why an app did not start. Anything after that is discarded; the app writes to
+  a pipe and never holds the log file itself.
 - **Boot hook.** Turning off "restore on login", or deleting the boot layout,
   removes the installed hook again. Only a plain file carrying this plugin's
   marker line is removed.

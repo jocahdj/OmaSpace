@@ -93,6 +93,8 @@ readonly MAX_ENTRIES_PER_WORKSPACE=128
 readonly MAX_STR_LEN=1024
 readonly MAX_CMD_ARGS=64
 readonly MAX_ARG_LEN=4096
+# Most of each restored app's output that is kept in its log.
+readonly MAX_APP_LOG_BYTES=$((64 * 1024))
 
 readonly EMPTY_STATE='{"layouts":{},"bootLayout":""}'
 
@@ -414,11 +416,18 @@ build_launcher() {
   # Falls back to a direct exec where uwsm-app is not installed.
   local wrap_json='[]'
   if [[ -x /usr/bin/uwsm-app ]]; then wrap_json='["/usr/bin/uwsm-app","--"]'; fi
-  # With a log file, the app's stdout/stderr go there (truncated per launch),
-  # so an app that dies on startup leaves its reason behind.
-  jq -r --argjson env "$env_json" --argjson wrap "$wrap_json" --arg log "$log_file" \
+  # With a log file, the first MAX_APP_LOG_BYTES of the app's stdout/stderr go
+  # there (truncated per launch), so an app that dies on startup leaves its
+  # reason behind. The app only ever holds a pipe, never the file: head stops
+  # at the limit and cat discards the rest, so however much the app prints
+  # over its lifetime the log can't grow further, and the app never sees a
+  # closed pipe. stdbuf makes head write lines as they come, not only once it
+  # has a block of them, so the log of an app that is still running is current.
+  jq -r --argjson env "$env_json" --argjson wrap "$wrap_json" --arg log "$log_file" --arg max "$MAX_APP_LOG_BYTES" \
     '"#!/bin/bash -p\n"
-     + (if $log != "" then "exec >" + ($log | @sh) + " 2>&1\n" else "" end)
+     + (if $log != "" then
+         "exec > >(umask 077; /usr/bin/stdbuf -o0 /usr/bin/head -c " + $max + " >" + ($log | @sh) + "; exec /usr/bin/cat >/dev/null) 2>&1\n"
+       else "" end)
      + "exec /usr/bin/env -i -- " + (($env + $wrap + .) | map(@sh) | join(" "))' \
     <<<"$cmd_json" >"$launcher" || return 1
   chmod 700 -- "$launcher"
@@ -563,7 +572,8 @@ cmd_restore() {
     exit 1
   fi
 
-  # Per-app output logs from the most recent restore, replaced each time:
+  # Per-app output logs from the most recent restore, replaced each time and
+  # capped at MAX_APP_LOG_BYTES each (see build_launcher):
   # $STATE_DIR/logs/<n>-<class>.log. Created through the verified state
   # directory descriptor like everything else here.
   local logs_dir="" logs_dir_real=""
