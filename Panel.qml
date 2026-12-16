@@ -213,16 +213,6 @@ Panel {
     if (name) root.restoreLayout(name, root.warnWindows.map(function(w) { return String(w.address) }))
   }
   function cancelRestore() { root.warnRestoreName = "" }
-  // "foot ×3, firefox"
-  function appSummary(classes) {
-    var counts = {}, order = []
-    for (var i = 0; i < classes.length; i++) {
-      var c = String(classes[i])
-      if (!Object.prototype.hasOwnProperty.call(counts, c)) { counts[c] = 0; order.push(c) }
-      counts[c]++
-    }
-    return order.map(function(c) { return counts[c] > 1 ? c + " ×" + counts[c] : c }).join(", ")
-  }
 
   // Closes the windows at these addresses first, if any.
   function restoreLayout(name, closeAddresses) {
@@ -376,7 +366,7 @@ Panel {
       anchors.fill: parent
       // While the warning is up the keys belong to it; Escape means No.
       onCloseRequested: restoreWarning.opened ? root.cancelRestore() : root.close()
-      onMoveRequested: function(dx, dy) { if (restoreWarning.opened) restoreWarning.toggleChoice() }
+      onMoveRequested: function(dx, dy) { if (restoreWarning.opened) restoreWarning.move(dx, dy) }
       onTabRequested: function(direction) { if (restoreWarning.opened) restoreWarning.toggleChoice() }
       onActivateRequested: function(modifiers) { if (restoreWarning.opened) restoreWarning.activate() }
 
@@ -640,7 +630,7 @@ Panel {
         anchors.fill: parent
         opened: root.warnRestoreName !== ""
         layoutName: root.warnRestoreName
-        closingApps: root.appSummary(root.warnWindows.map(function(w) { return w.class }))
+        windows: root.warnWindows
         foreground: root.bar ? root.bar.foreground : Commons.Color.foreground
         fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
         onOpenedChanged: if (opened) keyCatcher.forceActiveFocus()

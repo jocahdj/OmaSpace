@@ -28,7 +28,9 @@ Click the tiled windows icon in the bar (top-right by default).
 - Each saved layout shows **Restore** (relaunches every app straight onto its
   saved workspace) and **✕** (delete, with confirmation).
 - If apps are open that don't belong in the layout, **Restore** warns first and
-  lists them. **Yes** closes those and then restores; **No** does nothing. An
+  lists every window that would close. **Yes** closes those and then restores;
+  **No** does nothing. If the list is too long to fit, **Yes** stays disabled
+  until you have scrolled to its end (mouse, or the up and down keys). An
   app belongs if the layout has it on that workspace, so one on the wrong
   workspace closes and reopens on the right one. Apps already in place stay
   open. Apps are asked to close, never killed, so one that wants to save your

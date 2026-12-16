@@ -726,14 +726,23 @@ extra_windows() {
   jq -c --arg name "$1" --argjson state "$STATE_JSON" "$EXTRA_WINDOWS_JQ" <<<"$clients"
 }
 
-# Prints the windows restoring a layout would close, [{class, address}], for
-# the panel to warn about. Empty when every open window belongs.
+# Prints the windows restoring a layout would close, [{class, title, workspace,
+# address}], for the panel to warn about. Empty when every open window belongs.
+# Class and title are only for reading there, so control and invisible
+# formatting characters are replaced and a very long title is cut.
 cmd_check() {
   local name="${1:?Usage: window-layouts.sh check <name>}"
   validate_name "$name"
   local extra
   extra="$(extra_windows "$name")" || exit 1
-  jq -c 'map({class, address})' <<<"$extra"
+  jq -c '
+    def readable: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+"; " ");
+    map({
+      class: (.class | readable),
+      title: ((.title // "") | readable | if length > 200 then .[:200] + "…" else . end),
+      workspace: .workspace.id,
+      address
+    })' <<<"$extra"
 }
 
 # Asks windows that do not belong in layout $1 to close, the way Super+W does,
